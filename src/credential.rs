@@ -255,27 +255,36 @@ pub fn default_auth_profile_id() -> Result<Option<String>> {
 
 pub fn discover_workspaces() -> Result<Value> {
     let auth_status = baijimu_cli::auth_status();
-    let mut warning = auth_status.as_ref().err().map(ToString::to_string);
-    let discovered = if auth_status
+    let discovery = auth_status
         .as_ref()
-        .is_ok_and(|status| status.authenticated)
-    {
-        match baijimu_cli::list_workspaces() {
-            Ok(workspaces) => Some(workspaces),
-            Err(error) => {
-                warning = Some(format!("暂时无法通过 baijimu CLI 读取工作区：{error}"));
-                None
-            }
-        }
-    } else {
-        None
+        .map_err(|e| format!("{e:#}"))
+        .and_then(|auth| baijimu_cli::discover_workspaces(auth).map_err(|e| format!("{e:#}")));
+    let mut workspaces = {
+        let _read = crate::state_access::read()?;
+        merge_workspace_options(
+            auth_status.as_ref().ok(),
+            discovery.as_ref().ok().map(|d| d.workspaces.as_slice()),
+            &load_metadata()?,
+        )
     };
-    let _read = crate::state_access::read()?;
-    let workspaces = merge_workspace_options(
-        auth_status.as_ref().ok(),
-        discovered.as_deref(),
-        &load_metadata()?,
-    );
+    for item in &mut workspaces {
+        item.authorization_check_failed = match &discovery {
+            Ok(result) => result.failures.contains_key(&item.workspace_id),
+            Err(_) => true,
+        };
+    }
+    let warning = match &discovery {
+        Err(error) => Some(format!("工作区授权核验失败：{error}")),
+        Ok(result) if !result.failures.is_empty() => Some(
+            result
+                .failures
+                .iter()
+                .map(|(id, reason)| format!("工作区 {id} 核验失败：{reason}"))
+                .collect::<Vec<_>>()
+                .join("；"),
+        ),
+        Ok(_) => None,
+    };
 
     Ok(json!({
         "authenticated": auth_status.as_ref().is_ok_and(|auth| auth.authenticated),
@@ -603,7 +612,7 @@ pub fn commit_workspace_reauthorization(
     Ok(profile)
 }
 
-fn authorized_workspace(workspace_id: u64) -> Result<baijimu_cli::Workspace> {
+pub(crate) fn authorized_workspace(workspace_id: u64) -> Result<baijimu_cli::Workspace> {
     if workspace_id == 0 {
         anyhow::bail!("工作区 ID 必须大于 0");
     }
@@ -900,6 +909,7 @@ fn merge_workspace_options(
             WorkspaceOption {
                 workspace_id,
                 name,
+                authorization_check_failed: false,
                 authorized: discovered
                     .is_some_and(|items| items.iter().any(|item| item.id == workspace_id))
                     && authorization.is_some_and(|auth| auth.covers_workspace(workspace_id)),
@@ -2747,7 +2757,7 @@ fi
         fs::create_dir_all(&root).unwrap();
         fs::write(&cli, r#"#!/bin/sh
 case "$*" in
-  "auth status")
+  "auth status --json")
     printf '%s\n' '{"authenticated":true,"baseUrl":"https://example.test","allUserWorkspaces":true,"workspaceIds":[]}'
     ;;
   "workspace get --workspace-id 42 --json")
@@ -2789,6 +2799,86 @@ esac
             fs::read_to_string(issuance_log).unwrap(),
             "initial-test-credential\nrotated-test-credential\n"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_discovery_uses_scoped_get_or_paginated_list_and_preserves_each_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = TEST_ENVIRONMENT_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!("codex-discovery-{}", std::process::id()));
+        let cli = root.join("baijimu");
+        let data = root.join("data");
+        let _env = EnvRestore::set(&[
+            ("BAIJIMU_LOCAL_APP_DATA_DIR", &data),
+            ("CODEX_DESKTOP_BAIJIMU_BINARY", &cli),
+            ("HOME", &root),
+            ("USERPROFILE", &root),
+        ]);
+        fs::create_dir_all(&data).unwrap();
+        fs::write(&cli, r#"#!/bin/sh
+dir="${0%/*}"
+echo "$*" >> "$dir/calls"
+case "$*" in
+  "auth status --json") cat "$dir/scope"; exit ;;
+  "workspace get --workspace-id 42 --json") data='{"id":42,"name":"研发"}' ;;
+  "workspace get --workspace-id 7 --json") data='{"id":8,"name":"其他"}' ;;
+  "workspace get --workspace-id 9 --json")
+    echo '{"contractVersion":"1.0.0","errorCode":"FORBIDDEN","data":{"message":"membership revoked"}}'
+    exit 1 ;;
+  "workspace list --json --page 1 --page-size 200") data='{"list":[{"id":42,"name":"研发"}],"totalPages":2}' ;;
+  "workspace list --json --page 2 --page-size 200") data='{"list":[{"id":11,"name":"运营"}],"totalPages":2}' ;;
+  *) exit 2 ;;
+esac
+printf '{"contractVersion":"1.0.0","errorCode":"0","data":%s}\n' "$data"
+"#).unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        let discover = |authenticated: bool, all: bool, ids: &[u64]| {
+            fs::write(root.join("calls"), "").unwrap();
+            fs::write(
+                root.join("scope"),
+                json!({
+                    "baseUrl": "https://example.test", "authenticated": authenticated,
+                    "allUserWorkspaces": all, "workspaceIds": ids
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let state = discover_workspaces().unwrap();
+            (state, fs::read_to_string(root.join("calls")).unwrap())
+        };
+
+        let (single, calls) = discover(true, false, &[42, 42]);
+        assert_eq!(
+            calls,
+            "auth status --json\nworkspace get --workspace-id 42 --json\n"
+        );
+        assert!(single["discoveryWarning"].is_null());
+        assert_eq!(single["workspaces"][0]["authorized"], true);
+        assert_eq!(single["workspaces"][0]["configured"], false);
+
+        let (partial, calls) = discover(true, false, &[7, 9, 42]);
+        assert!(!calls.contains("workspace list"));
+        let options = partial["workspaces"].as_array().unwrap();
+        assert_eq!(options.len(), 3);
+        for item in options {
+            let verified = item["workspaceId"] == 42;
+            assert_eq!(item["authorized"], verified);
+            assert_eq!(item["authorizationCheckFailed"], !verified);
+        }
+        let warning = partial["discoveryWarning"].as_str().unwrap();
+        assert!(warning.contains("不匹配") && warning.contains("FORBIDDEN"));
+
+        let (all, calls) = discover(true, true, &[]);
+        assert!(!calls.contains("workspace get"));
+        assert_eq!(calls.matches("workspace list").count(), 2);
+        assert_eq!(all["workspaces"].as_array().unwrap().len(), 2);
+        assert!(all["discoveryWarning"].is_null());
+
+        let (logout, calls) = discover(false, false, &[]);
+        assert_eq!(calls, "auth status --json\n");
+        assert_eq!(logout["workspaces"], json!([]));
         fs::remove_dir_all(root).unwrap();
     }
 

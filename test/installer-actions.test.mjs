@@ -257,7 +257,7 @@ test("CLI 0.128 discovery without a default uses the active workspace binding", 
   assert.equal(ready.args.workspaceId, 42);
 });
 
-test("first install requires explicit selection even with one authorized workspace", async () => {
+test("first install preselects a sole verified workspace without submitting it on load or refresh", async () => {
   const page = await failedInstallerPage(undefined, {
     credentialState: () => ({}),
     setupState: () => ({ status: "pending" }),
@@ -266,8 +266,10 @@ test("first install requires explicit selection even with one authorized workspa
   assert.equal(page.calls.find((call) => call.operation === "ensureCodexReady").args.workspaceId, null);
   assert.equal(page.elements.get("setup-workspace-panel").hidden, false);
   const select = page.elements.get("setup-workspace-select");
-  select.value = "42";
-  select.listeners.change();
+  assert.equal(select.value, "42");
+  assert.equal(page.elements.get("setup-workspace-confirm").disabled, false);
+  await vm.runInContext("refreshState()", page.context);
+  assert.ok(page.calls.filter((call) => call.operation === "ensureCodexReady").every((call) => call.args.workspaceId === null));
   page.elements.get("setup-workspace-confirm").listeners.click();
   await new Promise(setImmediate);
   assert.equal(page.calls.filter((call) => call.operation === "ensureCodexReady").at(-1).args.workspaceId, 42);
@@ -282,7 +284,7 @@ test("retry retains the failed operation workspace when another target is select
 });
 
 
-test("choosing a setup workspace clears the previous selection error on success", async () => {
+test("choosing a setup workspace clears the previous selection prompt on success", async () => {
   let ready = false;
   const page = await failedInstallerPage(undefined, {
     credentialState: () => ({}),
@@ -291,7 +293,8 @@ test("choosing a setup workspace clears the previous selection error on success"
       ? { readiness: "ready", setup: { status: "succeeded" } }
       : { readiness: "needs_workspace", message: "请选择工作区", setup: { status: "pending" } },
   });
-  assert.equal(page.elements.get("error").hidden, false);
+  assert.equal(page.elements.get("error").hidden, true);
+  assert.match(page.elements.get("message").textContent, /确认工作区/);
   ready = true;
   page.elements.get("setup-workspace-select").value = "42";
   page.elements.get("setup-workspace-select").listeners.change();
@@ -299,4 +302,44 @@ test("choosing a setup workspace clears the previous selection error on success"
   await new Promise(setImmediate);
   assert.equal(page.elements.get("error").hidden, true);
   assert.equal(page.elements.get("setup-workspace-panel").hidden, true);
+});
+
+test("multiple targets require selection and a failed lookup cannot be confirmed after refresh", async () => {
+  let failed = false;
+  const page = await failedInstallerPage(() => ({
+    workspaces: [
+      { workspaceId: 7, name: "甲", authorized: !failed, authorizationCheckFailed: failed },
+      { workspaceId: 42, name: "乙", authorized: true },
+    ],
+    discoveryWarning: failed ? "工作区 7 核验失败" : "",
+  }), {
+    credentialState: () => ({}),
+    setupState: () => ({ status: "pending" }),
+    ensureCodexReady: () => ({ readiness: "needs_workspace", setup: { status: "pending" } }),
+  });
+  const select = page.elements.get("setup-workspace-select");
+  const confirm = page.elements.get("setup-workspace-confirm");
+  assert.equal(select.value, "");
+  assert.equal(confirm.disabled, true);
+  select.value = "7";
+  select.listeners.change();
+  failed = true;
+  await vm.runInContext("refreshState()", page.context);
+  assert.equal(select.children[1].disabled, true);
+  assert.match(select.children[1].textContent, /核验失败/);
+  assert.equal(select.value, "42");
+  assert.match(page.elements.get("warning").textContent, /工作区 7/);
+  assert.ok(page.calls.filter((call) => call.operation === "ensureCodexReady").every((call) => call.args.workspaceId === null));
+});
+
+test("failed verification of a bound profile cannot retarget it to another available workspace", async () => {
+  const page = await failedInstallerPage(() => ({
+    workspaces: [
+      { workspaceId: 42, name: "甲", authorized: false, authorizationCheckFailed: true },
+      { workspaceId: 7, name: "乙", authorized: true },
+    ],
+  }), { ensureCodexReady: () => ({ readiness: "needs_workspace", setup: { status: "pending" } }) });
+  assert.equal(page.calls.find((call) => call.operation === "ensureCodexReady").args.workspaceId, null);
+  assert.equal(page.elements.get("setup-workspace-select").value, "");
+  assert.equal(page.elements.get("setup-workspace-confirm").disabled, true);
 });

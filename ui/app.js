@@ -1,5 +1,5 @@
 import {
-  boundSetupWorkspaceId,
+  setupWorkspaceChoices,
   setupRetryWorkspaceId,
   codexWorkspaceMeta,
   codexCapabilityMeta,
@@ -38,7 +38,6 @@ let credentialState = null;
 let workspaceDiscovery = null;
 let setupState = null;
 let selectedSetupWorkspaceId = null;
-let setupWorkspaceSelectionInitialized = false;
 let setupMonitorGeneration = 0;
 let selectedAuthProfileId = null;
 let selectedCodexWorkspaceId = null;
@@ -767,7 +766,8 @@ function renderSetupWorkspaceSelection() {
   for (const workspace of credentialState?.workspaces || []) {
     const option = document.createElement("option");
     option.value = String(workspace.workspaceId);
-    option.textContent = `${workspace.name}（${workspace.workspaceId}）${workspace.authorized ? "" : " · 未授权"}`;
+    const suffix = workspace.authorizationCheckFailed ? " · 核验失败" : workspace.authorized ? "" : " · 未授权";
+    option.textContent = `${workspace.name}（${workspace.workspaceId}）${suffix}`;
     option.disabled = !workspace.authorized;
     select.append(option);
   }
@@ -775,9 +775,9 @@ function renderSetupWorkspaceSelection() {
   elements["setup-workspace-confirm"].disabled = accountBusy || !selectedSetupWorkspaceId;
 }
 
-async function ensureCodexReady() {
+async function ensureCodexReady(workspaceId) {
   setAccountBusy(true);
-  const readiness = await invokeManagement("ensureCodexReady", { workspaceId: selectedSetupWorkspaceId });
+  const readiness = await invokeManagement("ensureCodexReady", { workspaceId });
   setupState = readiness?.setup || setupState;
   renderSetupState();
   elements["setup-workspace-panel"].hidden = readiness?.readiness !== "needs_workspace";
@@ -797,10 +797,18 @@ async function ensureCodexReady() {
       return;
     case "needs_workspace":
       renderSetupWorkspaceSelection();
-      showError(readiness?.message || "请选择百积木工作区。", {
-        action: () => loadState({ ensureReady: true }),
-        label: "重新检查",
-      });
+      if (credentialState.workspaces.some((item) => item.authorized)) {
+        setMessage("message", selectedSetupWorkspaceId
+          ? "请确认工作区，点击“安装并配置”继续。"
+          : "请选择用于安装或修复的百积木工作区。");
+      } else {
+        showError(workspaceDiscovery?.discoveryWarning
+          ? "工作区核验失败，请重新检查。"
+          : "没有可用的授权工作区，请在百积木中完成设备授权。", {
+          action: () => loadState({ ensureReady: true }),
+          label: "重新检查",
+        });
+      }
       return;
     default:
       throw new Error(readiness?.message || "无法确认本机 Codex 初始化状态。");
@@ -821,10 +829,7 @@ async function loadState({ ensureReady = false, monitor = true } = {}) {
     workspaceDiscovery = null;
     credentialState = credentialView(credential);
     setupState = setup;
-    if (!setupWorkspaceSelectionInitialized) {
-      selectedSetupWorkspaceId = boundSetupWorkspaceId(credentialState);
-      setupWorkspaceSelectionInitialized = true;
-    }
+    selectedSetupWorkspaceId = null;
     // Render local state first; discovery failure must not hide it or reuse old authorization.
     renderCredentialState();
     renderSetupState();
@@ -834,9 +839,11 @@ async function loadState({ ensureReady = false, monitor = true } = {}) {
       workspaceDiscovery = { workspaces: [], discoveryWarning: errorMessage(error) };
     }
     credentialState = credentialView(credential);
+    const { target, selection } = setupWorkspaceChoices(credentialState);
+    selectedSetupWorkspaceId = selection;
     renderCredentialState();
     renderSetupState();
-    if (ensureReady && !credential.operation?.running) await ensureCodexReady();
+    if (ensureReady && !credential.operation?.running) await ensureCodexReady(target);
     else if (monitor && setupState?.status === "running") void monitorSetup();
   } catch (error) {
     elements["runtime-status-badge"].textContent = "检查失败";
@@ -926,7 +933,8 @@ elements["setup-workspace-select"].addEventListener("change", () => {
 });
 elements["setup-workspace-confirm"].addEventListener("click", () => {
   clearNotices();
-  void ensureCodexReady().catch((error) => showError(errorMessage(error)))
+  if (!credentialState?.workspaces.some((item) => item.authorized && item.workspaceId === selectedSetupWorkspaceId)) return;
+  void ensureCodexReady(selectedSetupWorkspaceId).catch((error) => showError(errorMessage(error)))
     .finally(() => setAccountBusy(setupState?.status === "running"));
 });
 elements["add-workspace-button"].addEventListener("click", openWorkspaceCreateModal);

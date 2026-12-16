@@ -51,6 +51,7 @@ pub struct WorkspaceOption {
     pub workspace_id: u64,
     pub name: String,
     pub authorized: bool,
+    pub authorization_check_failed: bool,
     pub configured: bool,
     pub user_ids: Vec<u64>,
 }

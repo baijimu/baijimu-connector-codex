@@ -276,6 +276,10 @@ impl SetupManager {
             }
         };
 
+        // The selection may have been revoked since the page was rendered.
+        // Recheck on every install and retry before downloading or writing.
+        credential::authorized_workspace(workspace_id)
+            .map_err(|error| anyhow::anyhow!("{error:#}"))?;
         crate::state_access::initialize_local_data()?;
         let started_at = now_epoch_seconds();
         let running = SetupStatus {

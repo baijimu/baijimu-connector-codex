@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 const BAIJIMU_BINARY_ENV: &str = "CODEX_DESKTOP_BAIJIMU_BINARY";
 const WORKSPACE_PAGE_SIZE: u64 = 200;
@@ -74,7 +75,7 @@ pub fn command() -> Result<Command> {
 }
 
 pub fn auth_status() -> Result<AuthStatus> {
-    let contract: AuthStatusContract = run_json("auth status", &["auth", "status"])?;
+    let contract: AuthStatusContract = run_json("auth status", &["auth", "status", "--json"])?;
     parse_auth_status(contract)
 }
 
@@ -91,8 +92,66 @@ fn parse_auth_status(contract: AuthStatusContract) -> Result<AuthStatus> {
     })
 }
 
-pub fn list_workspaces() -> Result<Vec<Workspace>> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+#[derive(Debug, Default)]
+pub struct WorkspaceDiscovery {
+    pub workspaces: Vec<Workspace>,
+    pub failures: BTreeMap<u64, String>,
+}
+
+pub fn discover_workspaces(auth: &AuthStatus) -> Result<WorkspaceDiscovery> {
+    let mut result = WorkspaceDiscovery::default();
+    if !auth.authenticated {
+        return Ok(result);
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    if auth.all_user_workspaces {
+        result.workspaces = list_workspaces(deadline)?;
+        return Ok(result);
+    }
+
+    // Bound both subprocess concurrency and the entire discovery operation.
+    const MAX_PARALLEL_LOOKUPS: usize = 4;
+    for batch in auth.workspace_ids.chunks(MAX_PARALLEL_LOOKUPS) {
+        if Instant::now() >= deadline {
+            for &id in batch {
+                result
+                    .failures
+                    .insert(id, "工作区发现超过 15 秒期限".to_string());
+            }
+            continue;
+        }
+        std::thread::scope(|scope| {
+            let lookups = batch
+                .iter()
+                .map(|&id| {
+                    (
+                        id,
+                        scope.spawn(move || {
+                            let remaining = deadline
+                                .checked_duration_since(Instant::now())
+                                .context("工作区发现超过 15 秒期限")?;
+                            get_workspace_with_timeout(id, remaining.min(Duration::from_secs(10)))
+                        }),
+                    )
+                })
+                .collect::<Vec<_>>();
+            for (id, lookup) in lookups {
+                match lookup
+                    .join()
+                    .unwrap_or_else(|_| anyhow::bail!("工作区查询线程异常"))
+                {
+                    Ok(workspace) => result.workspaces.push(workspace),
+                    Err(error) => {
+                        result.failures.insert(id, format!("{error:#}"));
+                    }
+                }
+            }
+        });
+    }
+    Ok(result)
+}
+
+fn list_workspaces(deadline: Instant) -> Result<Vec<Workspace>> {
     let mut page = 1_u64;
     let mut workspaces = BTreeMap::new();
     loop {
@@ -143,10 +202,17 @@ pub fn list_workspaces() -> Result<Vec<Workspace>> {
 }
 
 pub fn get_workspace(workspace_id: u64) -> Result<Workspace> {
+    get_workspace_with_timeout(workspace_id, Duration::from_secs(10))
+}
+
+fn get_workspace_with_timeout(workspace_id: u64, timeout: Duration) -> Result<Workspace> {
     require_workspace_id(workspace_id)?;
     let args = workspace_get_args(workspace_id);
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-    let workspace: WorkspaceContract = run_cmodel_json("workspace get", &args)?;
+    let workspace: WorkspaceContract = cmodel_data(
+        run_json_with_timeout("workspace get", &args, timeout)?,
+        "workspace get",
+    )?;
     if workspace.id != workspace_id {
         bail!(
             "baijimu CLI workspace get 返回的工作区不匹配：expected={workspace_id}, actual={}",
@@ -230,14 +296,6 @@ fn run_json_with_timeout<T: DeserializeOwned>(
     }
     crate::json_compat::from_slice(&output.stdout)
         .with_context(|| format!("baijimu CLI {operation} 未返回合法 JSON"))
-}
-
-fn run_cmodel_json<T>(operation: &str, args: &[&str]) -> Result<T>
-where
-    T: DeserializeOwned,
-{
-    let response: CModelResponse<T> = run_json(operation, args)?;
-    cmodel_data(response, operation)
 }
 
 fn cmodel_data<T>(response: CModelResponse<T>, operation: &str) -> Result<T> {

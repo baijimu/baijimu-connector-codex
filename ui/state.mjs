@@ -24,7 +24,8 @@ export function normalizeCredentialState(value) {
         .map((workspace) => ({
           workspaceId: positiveInteger(workspace?.workspaceId),
           name: String(workspace?.name || "").trim(),
-          authorized: workspace?.authorized === true,
+          authorized: workspace?.authorized === true && workspace?.authorizationCheckFailed !== true,
+          authorizationCheckFailed: workspace?.authorizationCheckFailed === true,
           configured: workspace?.configured === true,
           userIds: Array.isArray(workspace?.userIds) ? workspace.userIds.map(positiveInteger).filter(Boolean) : [],
         }))
@@ -376,6 +377,16 @@ export function boundSetupWorkspaceId(state) {
   const binding = state?.activeCodexWorkspace?.authProfileId;
   const profile = state?.profiles?.find((item) => item.profileId === binding);
   return profile?.kind === "baijimu" ? positiveInteger(profile.workspaceId) : null;
+}
+
+// Only an existing channel binding may submit a target on page load. A
+// single verified option can be preselected, but still requires a click.
+export function setupWorkspaceChoices(state) {
+  const bound = boundSetupWorkspaceId(state);
+  const verified = (state?.workspaces || []).filter((item) => item.authorized);
+  const target = verified.some((item) => item.workspaceId === bound) ? bound : null;
+  const selection = target ?? (verified.length === 1 && !bound ? verified[0].workspaceId : null);
+  return { target, selection };
 }
 
 export function setupRetryWorkspaceId(setup, selectedWorkspaceId) {

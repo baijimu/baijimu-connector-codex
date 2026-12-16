@@ -29,7 +29,7 @@ test("Baijimu CLI exclusively owns platform authentication and Partner API calls
     /llm-credential\/partner\/v1|partner\/v1\/workspaces/,
   );
 
-  assert.match(platformCli, /\["auth", "status"\]/);
+  assert.match(platformCli, /\["auth", "status", "--json"\]/);
   assert.match(platformCli, /"workspace",\s*"list"/);
   assert.match(platformCli, /"workspace", "get"/);
   assert.match(

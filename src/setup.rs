@@ -22,6 +22,8 @@ mod source;
 #[cfg(any(target_os = "windows", test))]
 use contract::InstallerResultEnvelope;
 pub use contract::InstallerStatus;
+#[cfg(any(windows, test))]
+mod windows_cache;
 mod windows_recovery;
 
 const SETUP_STATUS_FILE: &str = "setup-status.json";
@@ -75,6 +77,8 @@ enum SetupCompletion {
 #[derive(Clone, Debug)]
 struct SetupInstallation {
     completion: SetupCompletion,
+    #[cfg(windows)]
+    installed_package: Option<contract::PackageRecovery>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -306,8 +310,9 @@ impl SetupManager {
         let manager = self.clone();
         let background = running.clone();
         thread::spawn(move || {
+            #[cfg(windows)]
+            let cache_attempt = windows_cache::begin();
             let install_result = run_install(workspace_id, elevate);
-            drop(operation);
             match install_result {
                 Ok(installed) => {
                     let completed = SetupStatus {
@@ -326,7 +331,17 @@ impl SetupManager {
                         completed_at_epoch_seconds: Some(now_epoch_seconds()),
                         installer_status: None,
                     };
-                    let _ = manager.replace(completed);
+                    if let Err(error) = manager.replace(completed) {
+                        eprintln!("保存 Codex 安装完成状态失败: {error}");
+                        return;
+                    }
+                    drop(operation);
+                    // Already on the setup worker. Neither polling nor a new operation
+                    // waits for deletion (which can take minutes on Windows).
+                    #[cfg(windows)]
+                    if let Some(package) = installed.installed_package {
+                        windows_cache::cleanup(cache_attempt, &installer_state_dir(), &package);
+                    }
                 }
                 Err(error) => {
                     let classification = classify_setup_failure(&error);
@@ -473,7 +488,7 @@ fn run_windows_install(workspace_id: u64, elevate: bool) -> Result<SetupInstalla
     let auto_activate = credential::should_auto_activate_workspace_after_setup()?;
     let desktop_guard = SetupDesktopGuard::stop_for_activation(auto_activate)?;
 
-    let install_result = (|| -> Result<Option<PathBuf>> {
+    let install_result = (|| -> Result<(bool, Option<contract::PackageRecovery>)> {
         let prepared = credential::initialize_workspace_profile(workspace_id)?;
         let profile_home = PathBuf::from(&prepared.profile.codex_home);
         credential::finalize_workspace_setup(&prepared.profile, auto_activate)?;
@@ -540,19 +555,26 @@ fn run_windows_install(workspace_id: u64, elevate: bool) -> Result<SetupInstalla
             == credential::AuthMode::Baijimu
             && credential_state.active_workspace_id == Some(workspace_id)
             && Path::new(&credential_state.active_codex_home) == profile_home;
-        Ok(workspace_profile_is_active.then_some(profile_home))
+        Ok((
+            workspace_profile_is_active,
+            installer_result.installed_package,
+        ))
     })();
     let _ = fs::remove_file(&script_path);
-    let activated_profile_home = install_result?;
+    let (activate, installed_package) = install_result?;
 
     if !credential::codex_ready_for_workspace(workspace_id) {
         anyhow::bail!("安装脚本执行成功，但工作区凭证归属回查失败");
     }
-    let completion = match activated_profile_home {
-        Some(_) => desktop_guard.launch(),
-        None => SetupCompletion::completed_without_desktop_launch(),
+    let completion = if activate {
+        desktop_guard.launch()
+    } else {
+        SetupCompletion::completed_without_desktop_launch()
     };
-    Ok(SetupInstallation { completion })
+    Ok(SetupInstallation {
+        completion,
+        installed_package,
+    })
 }
 
 struct SetupDesktopGuard {
@@ -1030,6 +1052,7 @@ throw $message
         .unwrap();
         let value = read_json::<InstallerResultEnvelope>(&path).unwrap();
         assert!(value.ok);
+        assert!(value.installed_package.is_none());
         assert!(value.errors.is_empty());
         fs::remove_file(path).unwrap();
     }

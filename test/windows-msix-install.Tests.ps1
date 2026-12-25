@@ -53,6 +53,26 @@ try {
   Assert ($script:downloads -eq 1 -and $script:catalogReads -eq 1) 'Elevation must use exact prior artifact without network'
   Assert ($script:elevations -eq 1) 'Only explicit elevation may invoke UAC'
   $package = $script:PackageRecovery.packagePath
+  Assert ($script:result.installedPackage.packagePath -eq $package -and $script:result.installedPackage.sha256 -eq $hash) 'Report the verified installed package for cache retention'
+  Assert (-not $script:result.installedPackage.requiresElevation) 'Successful installation must not request elevation'
+  $finalize = [IO.File]::ReadAllText($installer)
+  $finalize = $finalize.Substring($finalize.IndexOf('$stopwatch.Stop()'))
+  function Complete-PendingInstallSteps($state, $detail) {}
+  function Write-InstallConsole($message) {}
+  $stopwatch = [Diagnostics.Stopwatch]::StartNew()
+  $resultPath = Join-Path $testRoot 'result.json'
+  $script:result.errors = @()
+  . ([scriptblock]::Create($finalize)) | Out-Null
+  $saved = Get-Content -Raw -Encoding UTF8 -LiteralPath $resultPath | ConvertFrom-Json
+  Assert ($saved.ok -and $saved.installedPackage.sha256 -eq $hash) 'Successful result must identify the installed digest'
+  Assert ($null -eq $script:PackageRecovery) 'Completed status must not expose failure actions'
+  Assert (Test-Path -LiteralPath $package) 'Successful setup must retain the current MSIX'
+  $env:CODEX_INSTALL_ELEVATE = '0'
+  function Add-AppxPackage { param($Path, $ErrorAction) $script:installs++ }
+  Install-CodexAppFromBaijimuCache
+  Assert ($script:downloads -eq 1 -and $script:installs -eq 2) 'A verified cached package must be reusable'
+  function Add-AppxPackage { param($Path, $ErrorAction) $script:installs++; throw 'Deployment failed HRESULT 0x80073D28' }
+  $env:CODEX_INSTALL_ELEVATE = '1'
   [IO.File]::WriteAllText($package, 'tampered')
   Assert-Throws { Install-CodexAppFromBaijimuCache } 'SHA256'
   Assert ($script:elevations -eq 1) 'Tampered package must never reach elevation'

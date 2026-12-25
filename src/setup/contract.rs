@@ -154,6 +154,7 @@ impl Error for InstallerProgressError {}
 #[serde(rename_all = "camelCase")]
 pub struct InstallerResultEnvelope {
     pub ok: bool,
+    pub installed_package: Option<PackageRecovery>,
     #[serde(default)]
     pub errors: Vec<String>,
 }

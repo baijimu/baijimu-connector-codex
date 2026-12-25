@@ -369,6 +369,7 @@ function Install-CodexAppFromBaijimuCache {
     throw
   }
   $script:PackageRecovery.requiresElevation = $false
+  $script:result.installedPackage = $script:PackageRecovery
   Set-InstallStep 5 "completed" "ChatGPT 桌面应用已安装"
 }
 
@@ -489,11 +490,8 @@ $result.ok = ($result.errors.Count -eq 0)
 $resultJson = $result | ConvertTo-Json -Depth 6
 Write-Utf8NoBomFile $resultPath ($resultJson + "`n")
 if ($result.ok) {
-  if ($script:PackageRecovery) {
-    Remove-Item -LiteralPath $script:PackageRecovery.packagePath -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath (Join-Path $installStateDir "package-recovery.json") -Force -ErrorAction SilentlyContinue
-    $script:PackageRecovery = $null
-  }
+  # The manager retires old cache entries only after committing setup success.
+  $script:PackageRecovery = $null
   Complete-PendingInstallSteps "skipped" "安装已完成"
   Write-InstallConsole ""
   Write-InstallConsole "ChatGPT 桌面应用和 Codex 配置已完成，可以关闭此窗口。"
